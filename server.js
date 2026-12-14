@@ -185,17 +185,21 @@ app.delete("/api/pois/:id", async (req, res) => {
   }
 });
 
-app.listen(PORT, "0.0.0.0", async () => {
+async function startServer() {
+  await fs.mkdir(DATA_DIR, { recursive: true });
   try {
-    await fs.mkdir(DATA_DIR, { recursive: true });
-    try {
-      await fs.access(POI_FILE);
-    } catch (error) {
-      if (error.code === "ENOENT") await savePois([]);
-      else throw error;
-    }
-    console.log("Server läuft auf Port " + PORT + "; POI-Datei: " + POI_FILE);
+    await fs.access(POI_FILE);
   } catch (error) {
-    console.error("Datenverzeichnis konnte nicht vorbereitet werden:", error);
+    if (error.code === "ENOENT") await savePois([]);
+    else throw error;
   }
+
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log("Server läuft auf Port " + PORT + "; POI-Datei: " + POI_FILE);
+  });
+}
+
+startServer().catch((error) => {
+  console.error("Server konnte nicht gestartet werden:", error);
+  process.exitCode = 1;
 });
