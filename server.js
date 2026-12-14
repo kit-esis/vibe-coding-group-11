@@ -31,9 +31,16 @@ async function savePois(pois) {
   await fs.rename(temporaryFile, POI_FILE);
 }
 
-function queueSave(pois) {
-  writeQueue = writeQueue.then(() => savePois(pois));
-  return writeQueue;
+function updatePois(mutator) {
+  const operation = writeQueue.then(async () => {
+    const pois = await readPois();
+    const result = await mutator(pois);
+    if (result && result.save) await savePois(pois);
+    return result ? result.value : undefined;
+  });
+  // Keep the queue usable after a failed operation; the caller still receives the error.
+  writeQueue = operation.catch(() => {});
+  return operation;
 }
 
 function cleanText(value, maxLength) {
@@ -75,6 +82,8 @@ app.get("/api/pois", async (req, res) => {
 });
 
 // Reverse-Geocoding über Nominatim. Die Adresse bleibt im Formular editierbar.
+let lastReverseRequest = 0;
+
 app.get("/api/reverse", async (req, res) => {
   const lat = Number(req.query.lat);
   const lng = Number(req.query.lng);
@@ -84,6 +93,11 @@ app.get("/api/reverse", async (req, res) => {
   }
 
   try {
+    // Respect the public Nominatim service policy: at most one request per second.
+    const wait = Math.max(0, 1100 - (Date.now() - lastReverseRequest));
+    if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
+    lastReverseRequest = Date.now();
+
     const url = new URL("https://nominatim.openstreetmap.org/reverse");
     url.search = new URLSearchParams({
       format: "jsonv2",
@@ -114,15 +128,17 @@ app.post("/api/pois", async (req, res) => {
   if (validated.error) return res.status(400).json({ error: validated.error });
 
   try {
-    const pois = await readPois();
-    const poi = {
-      id: crypto.randomUUID(),
-      ...validated.poi,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
-    };
-    pois.push(poi);
-    await queueSave(pois);
+    const poi = await updatePois(async (pois) => {
+      const now = new Date().toISOString();
+      const created = {
+        id: crypto.randomUUID(),
+        ...validated.poi,
+        createdAt: now,
+        updatedAt: now
+      };
+      pois.push(created);
+      return { save: true, value: created };
+    });
     res.status(201).json(poi);
   } catch (error) {
     console.error("POI konnte nicht gespeichert werden:", error);
@@ -135,17 +151,18 @@ app.put("/api/pois/:id", async (req, res) => {
   if (validated.error) return res.status(400).json({ error: validated.error });
 
   try {
-    const pois = await readPois();
-    const index = pois.findIndex((poi) => poi.id === req.params.id);
-    if (index === -1) return res.status(404).json({ error: "POI nicht gefunden." });
-
-    pois[index] = {
-      ...pois[index],
-      ...validated.poi,
-      updatedAt: new Date().toISOString()
-    };
-    await queueSave(pois);
-    res.json(pois[index]);
+    const result = await updatePois(async (pois) => {
+      const index = pois.findIndex((poi) => poi.id === req.params.id);
+      if (index === -1) return { save: false, value: null };
+      pois[index] = {
+        ...pois[index],
+        ...validated.poi,
+        updatedAt: new Date().toISOString()
+      };
+      return { save: true, value: pois[index] };
+    });
+    if (!result) return res.status(404).json({ error: "POI nicht gefunden." });
+    res.json(result);
   } catch (error) {
     console.error("POI konnte nicht aktualisiert werden:", error);
     res.status(500).json({ error: "Der POI konnte nicht aktualisiert werden." });
@@ -154,12 +171,13 @@ app.put("/api/pois/:id", async (req, res) => {
 
 app.delete("/api/pois/:id", async (req, res) => {
   try {
-    const pois = await readPois();
-    const remaining = pois.filter((poi) => poi.id !== req.params.id);
-    if (remaining.length === pois.length) {
-      return res.status(404).json({ error: "POI nicht gefunden." });
-    }
-    await queueSave(remaining);
+    const deleted = await updatePois(async (pois) => {
+      const remaining = pois.filter((poi) => poi.id !== req.params.id);
+      if (remaining.length === pois.length) return { save: false, value: false };
+      pois.splice(0, pois.length, ...remaining);
+      return { save: true, value: true };
+    });
+    if (!deleted) return res.status(404).json({ error: "POI nicht gefunden." });
     res.status(204).end();
   } catch (error) {
     console.error("POI konnte nicht gelöscht werden:", error);
